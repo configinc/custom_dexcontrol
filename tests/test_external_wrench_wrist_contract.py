@@ -36,6 +36,8 @@ def _service() -> VegaRobotEnvService:
     )
     service.frame_type = "vega_mobile_base"
     service.control_hz = 20
+    service._max_lin_delta = 0.065625
+    service._max_rot_delta = 0.2625
     service.R_robot_to_world = None
     service.external_wrench_sensor_to_wrist_yaw_degrees = None
     service._force_calibration_applier_lock = threading.RLock()
