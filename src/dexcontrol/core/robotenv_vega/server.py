@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import signal
@@ -30,6 +31,9 @@ from core.robotenv_vega.force_calibration import (  # noqa: E402
 from core.robotenv_vega.force_calibration_lifecycle import (  # noqa: E402
     BilateralCalibrationPlan,
     ForceCalibrationLifecycle,
+)
+from core.robotenv_vega.controller_gain_profiles import (  # noqa: E402
+    ControllerGainProfiles, GainProfileBusy, add_rpc as add_controller_gain_rpc,
 )
 from core.robotenv_vega.vega_force_calibration import (  # noqa: E402
     DesiredNormalResetJointPositionsRad,
@@ -326,6 +330,7 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
             claim_robot=self._claim_robot_for_force_calibration,
             release_robot=self._release_robot_from_force_calibration,
         )
+        self._controller_gain_profiles = ControllerGainProfiles(self)
 
     # ------------------------------------------------------------------
     # Background control loop (for interpolation upsampling)
@@ -341,6 +346,10 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
             name=f"ctrl-loop-{self.arm_side}",
             daemon=True,
         )
+        # Gain admission must retain workers that outlive legacy Reset joins.
+        self._gain_control_loop_threads = [thread for thread in
+            getattr(self, "_gain_control_loop_threads", []) if thread.is_alive()]
+        self._gain_control_loop_threads.append(self._control_loop_thread)
         self._control_loop_thread.start()
 
     def _stop_control_loop(self) -> None:
@@ -367,7 +376,13 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
 
     def _claim_robot_for_force_calibration(self) -> bool:
         """Reserve command production without changing the normal Step path."""
+        profiles = getattr(self, "_controller_gain_profiles", None)
+        gain_generation = profiles.generation if profiles is not None else None
+        if profiles is not None and profiles.applying.is_set():
+            return False
         with self._force_calibration_admission_lock:
+            if profiles is not None and gain_generation != profiles.generation:
+                return False
             if self._force_calibration_owns_robot.is_set():
                 return False
             if not self._cmd_lock.acquire(blocking=False):
@@ -717,6 +732,9 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
             max_linear_delta_m=str(self._max_lin_delta),
             max_rotation_delta_rad=str(self._max_rot_delta),
         )
+        profiles = getattr(self, "_controller_gain_profiles", None)
+        if profiles is not None:
+            metadata["controller_gain_profile_json"] = json.dumps(profiles.static_config(), allow_nan=False)
         return robotenv_pb2.RobotConfig(
             gripper_type=self.gripper_type,
             frame_type=self.frame_type,
@@ -891,6 +909,12 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
                 context.set_details(f"Reset failed: {exc}")
                 return robotenv_pb2.ResetResponse()
 
+        profiles = getattr(self, "_controller_gain_profiles", None)
+        gain_generation = profiles.generation if profiles is not None else None
+        if profiles is not None and profiles.applying.is_set():
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Controller gain application is active")
+            return robotenv_pb2.ResetResponse(status="BUSY", message="Controller gain application is active")
         if self._force_calibration_owns_robot.is_set():
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
             context.set_details("force calibration owns robot commands")
@@ -913,6 +937,13 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
             self._stop_control_loop()
 
         with self._cmd_lock:
+            if profiles is not None and gain_generation != profiles.generation:
+                self._cancel_move.clear()
+                if was_running:
+                    self._start_control_loop()
+                context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                context.set_details("Gain operation overlapped Reset; retry explicitly")
+                return robotenv_pb2.ResetResponse(status="BUSY", message="Gain operation overlapped Reset")
             # Close the race where calibration claims ownership after Reset's
             # entry check but before Reset reaches the physical command lock.
             if self._force_calibration_owns_robot.is_set():
@@ -929,6 +960,8 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
                 )
             self._cancel_move.clear()
             try:
+                if profiles is not None and mode in ("home", "target", "random"):
+                    profiles.reset_started()
                 if mode == "home":
                     target_joints = self.reset_joints
                     self._execute_reset_sequence(
@@ -953,6 +986,8 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
                     return robotenv_pb2.ResetResponse()
 
                 observation, timestamp_us = self._create_observation()
+                if profiles is not None:
+                    profiles.reset_completed()
                 return robotenv_pb2.ResetResponse(
                     observation=observation,
                     status="SUCCESS",
@@ -970,6 +1005,12 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
                     self._start_control_loop()
 
     def Step(self, request, context):
+        profiles = getattr(self, "_controller_gain_profiles", None)
+        gain_generation = profiles.generation if profiles is not None else None
+        if profiles is not None and profiles.applying.is_set():
+            context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+            context.set_details("Controller gain application is active")
+            return robotenv_pb2.StepResponse(status="BUSY", message="Controller gain application is active")
         if self._force_calibration_owns_robot.is_set():
             context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
             context.set_details("force calibration owns robot commands")
@@ -1045,6 +1086,13 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
                         status="BUSY",
                         message="force calibration owns robot commands",
                     )
+                if profiles is not None:
+                    try:
+                        profiles.before_step(gain_generation)
+                    except GainProfileBusy as exc:
+                        context.set_code(grpc.StatusCode.FAILED_PRECONDITION)
+                        context.set_details(str(exc))
+                        return robotenv_pb2.StepResponse(status="BUSY", message=str(exc))
                 if self._robot.interpolation_enabled and self._control_loop_hz > 0:
                     # Existing interpolation dispatch is unchanged outside calibration.
                     self._robot.add_command_point(
@@ -1080,6 +1128,8 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
             except Exception as exc:
                 LOGGER.warning("create_action_dict failed, sending empty action_info: %s", exc)
                 action_info = {}
+            if profiles is not None:
+                action_info.update(self._action_dict_to_proto(profiles.record_fields()))
             t_after_ainfo = time.time()
 
             observation, timestamp_us = self._create_observation()
@@ -1756,6 +1806,7 @@ def serve(
 
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
     robotenv_pb2_grpc.add_RobotEnvServicer_to_server(service, server)
+    add_controller_gain_rpc(server, service._controller_gain_profiles)
 
     server_address = f"0.0.0.0:{grpc_port}"
     server.add_insecure_port(server_address)
@@ -1771,6 +1822,7 @@ def serve(
     def shutdown_handler(signum, frame):
         del signum, frame
         LOGGER.info("Shutting down Vega RobotEnv server")
+        service._controller_gain_profiles.shutdown()
         try:
             service._force_calibration_manager.shutdown()
         except Exception:

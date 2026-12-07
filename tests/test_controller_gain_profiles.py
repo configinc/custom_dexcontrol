@@ -1,0 +1,579 @@
+"""Actual Vega handlers + loopback gRPC; only SDK/hardware is replaced."""
+from concurrent import futures
+from copy import deepcopy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from types import MethodType, ModuleType, SimpleNamespace
+
+import grpc
+import numpy as np
+import pytest
+
+stub = ModuleType("base_arm_teleop")
+stub.BaseIKController = object
+sys.modules.setdefault("base_arm_teleop", stub)
+
+from dexcontrol.core.robotenv_vega.server import VegaRobotEnvService
+from core.robotenv_vega.controller_gain_profiles import ControllerGainProfiles, GainProfileBusy, add_rpc
+from proto import robotenv_pb2 as pb, robotenv_pb2_grpc as rpc
+
+
+class Arm:
+    def __init__(self):
+        self.p = [1.] * 7
+        self.calls = []
+        self.failure = None
+        self.read_failure = False
+        self.mismatch = False
+        self.entered = threading.Event()
+        self.release = None
+
+    def get_pid(self):
+        if self.read_failure:
+            raise RuntimeError("read timeout")
+        return dict(success=True, p=deepcopy(self.p))
+
+    def set_pid(self, p):
+        self.calls.append(list(p))
+        self.entered.set()
+        if self.release is not None:
+            assert self.release.wait(3)
+        if self.failure:
+            return dict(success=False, message=self.failure)
+        if not self.mismatch:
+            self.p = list(p)
+        return dict(success=True, p=deepcopy(self.p))
+
+
+def rig():
+    service = VegaRobotEnvService.__new__(VegaRobotEnvService)
+    arm = Arm()
+    service._robot = SimpleNamespace(arm=arm, hand=None, interpolation_enabled=False,
+        get_robot_state=lambda: ({"joint_velocities": np.zeros(7), "cartesian_position": np.zeros(7)}, {}),
+        update_command=lambda *a, **kw: None,
+        create_action_dict=lambda *a, **kw: {"target_cartesian_delta": [0.] * 6})
+    service._cmd_lock = threading.Lock()
+    service._force_calibration_admission_lock = threading.Lock()
+    service._force_calibration_owns_robot = threading.Event()
+    service._cancel_move = threading.Event()
+    service._control_loop_thread = None
+    service._control_loop_hz = 0
+    service._controller_gain_profiles = ControllerGainProfiles(service)
+    service._create_observation = lambda: ({}, 123)
+    service._safe_observation = service._create_observation
+    service._execute_reset_sequence = lambda *a, **kw: None
+    service._start_control_loop = lambda: None
+    service._stop_control_loop = lambda: None
+    service.reset_joints = np.zeros(7)
+    service.arm_side = "left"
+    service.robot_model = "vega_1"
+    service.gripper_type = "robotiq"
+    service.frame_type = "vega_mobile_base"
+    service.control_hz = 20
+    service._max_lin_delta = .06
+    service._max_rot_delta = .2
+    service.R_world_to_robot = None
+    return service, service._controller_gain_profiles
+
+
+def context():
+    return SimpleNamespace(code=None, set_code=lambda _: None, set_details=lambda _: None)
+
+
+def reset(service):
+    assert service.Reset(pb.ResetRequest(mode="home"), context()).status == "SUCCESS"
+
+
+@pytest.mark.parametrize("profile,scale", [("soft", .5), ("base", 1.), ("hard", 2.)])
+def test_actual_reset_set_readback_and_step_recording(profile, scale):
+    service, gain = rig()
+    assert not gain.get()["applied"]
+    assert not service._robot.arm.calls
+    reset(service)
+    state = gain.set({"profile": profile})
+    assert state["applied"] and state["factory_p_multipliers"] == [scale] * 7
+    assert gain.get() == state
+    assert service._robot.arm.calls == ([] if scale == 1 else [[scale] * 7])
+    service._robot.arm.read_failure = True  # No slow PID reads on Step.
+    response = service.Step(pb.StepRequest(action_space="cartesian_delta", action=[0.] * 7), context())
+    assert response.status == "SUCCESS"
+    assert response.action_info["controller_gain_profile"].string_value == profile
+    assert list(response.action_info["controller_factory_p_multipliers"].float_array.values) == [scale] * 7
+    assert not gain.reset_ready
+
+
+def test_no_compounding_and_stable_config():
+    service, gain = rig()
+    before = service.GetConfig(None, None).metadata["controller_gain_profile_json"]
+    reset(service)
+    for name in ["hard", "soft", "base", "hard", "hard"]:
+        gain.set({"profile": name})
+    assert service._robot.arm.calls == [[2.] * 7, [.5] * 7, [1.] * 7, [2.] * 7]
+    assert service.GetConfig(None, None).metadata["controller_gain_profile_json"] == before
+    assert gain.get()["d_policy"] == "unchanged"
+
+
+def test_current_reset_and_step_do_not_qualify_set():
+    service, gain = rig()
+    service.Reset(pb.ResetRequest(mode="current"), context())
+    with pytest.raises(GainProfileBusy, match="physical Reset"):
+        gain.set({"profile": "hard"})
+    reset(service)
+    gain.before_step()
+    with pytest.raises(GainProfileBusy, match="physical Reset"):
+        gain.set({"profile": "hard"})
+
+
+@pytest.mark.parametrize("velocity", [[.011] * 7, [float("nan")] * 7, [0.] * 6])
+def test_stationary_gate(velocity):
+    service, gain = rig()
+    reset(service)
+    service._robot.get_robot_state = lambda: ({"joint_velocities": velocity}, {})
+    with pytest.raises(GainProfileBusy, match="stationary"):
+        gain.set({"profile": "hard"})
+    assert not service._robot.arm.calls
+
+
+@pytest.mark.parametrize("payload", [{}, {"profile": "other"}, {"profile": "soft", "d": 1}, []])
+def test_invalid_requests(payload):
+    service, gain = rig()
+    with pytest.raises(ValueError):
+        gain.set(payload)
+    assert not service._robot.arm.calls
+
+
+@pytest.mark.parametrize("blocker", ["command", "calibration", "admission", "shutdown"])
+def test_ownership(blocker):
+    service, gain = rig()
+    reset(service)
+    lock = None
+    if blocker == "command":
+        lock = service._cmd_lock
+    elif blocker == "admission":
+        lock = service._force_calibration_admission_lock
+    elif blocker == "calibration":
+        service._force_calibration_owns_robot.set()
+    else:
+        gain.shutdown()
+    if lock:
+        lock.acquire()
+    try:
+        with pytest.raises(GainProfileBusy):
+            gain.set({"profile": "hard"})
+    finally:
+        if lock:
+            lock.release()
+    assert not service._robot.arm.calls
+
+
+@pytest.mark.parametrize("failure", ["timeout", "mismatch"])
+def test_failed_apply_blocks_step_and_recovers(failure):
+    service, gain = rig()
+    reset(service)
+    arm = service._robot.arm
+    arm.failure = "timeout" if failure == "timeout" else None
+    arm.mismatch = failure == "mismatch"
+    arm.read_failure = failure == "read"
+    with pytest.raises(RuntimeError):
+        gain.set({"profile": "hard"})
+    assert not gain.get()["applied"]
+    with pytest.raises(GainProfileBusy):
+        gain.before_step()
+    arm.failure = None
+    arm.mismatch = arm.read_failure = False
+    reset(service)
+    assert gain.set({"profile": "hard"})["applied"]
+
+
+def test_reset_does_not_verify_stale_readback():
+    service, gain = rig()
+    reset(service)
+    gain.set({"profile": "hard"})
+    service._robot.arm.read_failure = True
+    reset(service)
+    assert not gain.get()["applied"]
+    with pytest.raises(GainProfileBusy):
+        gain.before_step()
+
+
+def test_worker_stop_must_finish_before_firmware_write():
+    service, gain = rig()
+    reset(service)
+    thread = SimpleNamespace(is_alive=lambda: True)
+    service._control_loop_thread = thread
+    with pytest.raises(GainProfileBusy, match="worker"):
+        gain.set({"profile": "hard"})
+    assert service._control_loop_thread is thread
+    assert not service._robot.arm.calls
+
+
+def test_delay_blocks_step_reset_and_reports_applying():
+    service, gain = rig()
+    reset(service)
+    arm = service._robot.arm
+    arm.release = threading.Event()
+    with futures.ThreadPoolExecutor() as pool:
+        task = pool.submit(gain.set, {"profile": "hard"})
+        assert arm.entered.wait(1)
+        assert not gain.get()["applied"]
+        assert service.Step(pb.StepRequest(), context()).status == "BUSY"
+        assert service.Reset(pb.ResetRequest(mode="home"), context()).status == "BUSY"
+        arm.release.set()
+        assert task.result(timeout=1)["applied"]
+
+
+def load_rci():
+    root = Path(__file__).resolve().parents[2] / "rci-cc-vla-v2"
+    spec = importlib.util.spec_from_file_location("rci_gain_integration", root / "policy_inference_interface/controller_gain_profiles.py")
+    selection = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(selection)
+    # Use the actual RCI client module, without its conflicting core package.
+    hand_spec = importlib.util.spec_from_file_location("core.hand_types", root / "core/hand_types.py")
+    hand = importlib.util.module_from_spec(hand_spec)
+    hand_spec.loader.exec_module(hand)
+    sys.modules["core.hand_types"] = hand
+    spec = importlib.util.spec_from_file_location("actual_rci_robot_client", root / "core/robot_env_client.py")
+    client = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(client)
+    return selection, client.RobotEnvClient
+
+
+def test_actual_rci_loopback_bilateral_cache_and_partial_failure():
+    selection_module, client_class = load_rci()
+    services, servers, envs = [], [], []
+    try:
+        for side in ["left", "right"]:
+            service, gain = rig()
+            service.arm_side = side
+            server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+            rpc.add_RobotEnvServicer_to_server(service, server)
+            add_rpc(server, gain)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            servers.append(server)
+            services.append(service)
+            env = client_class.__new__(client_class)
+            env.robot_ip, env.robot_port = "127.0.0.1", port
+            env.channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+            env.stub = rpc.RobotEnvStub(env.channel)
+            env._rpc_timeout = 30
+            env._robot_config = None
+            envs.append(env)
+            assert env.stub.Reset(pb.ResetRequest(mode="home"), timeout=2).status == "SUCCESS"
+        runner = SimpleNamespace(robots_connected=True, env1=envs[0], env2=envs[1])
+        selector = selection_module.ControllerGainSelection()
+        scopes = {}
+        for name in ["base", "soft", "hard", "base"]:
+            operation = selector.begin(runner, profile=name)
+            assert selector.status(runner)["start_block"]
+            assert selector.execute(operation)["phase"] == "ready"
+            assert not selector.status(runner)["start_block"]
+            scope = json.dumps(selection_module.calibration_robot_configs(envs), sort_keys=True)
+            if name in scopes:
+                assert scope == scopes[name]
+            scopes[name] = scope
+            for env in envs:
+                env._robot_config = None
+            assert json.dumps(selection_module.calibration_robot_configs(envs), sort_keys=True) == scope
+        assert len(set(scopes.values())) == 3
+        services[1]._robot.arm.failure = "simulated firmware save failure"
+        result = selector.execute(selector.begin(runner, profile="hard"))
+        assert result["phase"] == "error"
+        assert selector.status(runner)["start_block"]
+        assert services[0]._controller_gain_profiles.get()["applied"]
+        assert not services[1]._controller_gain_profiles.get()["applied"]
+        with pytest.raises(ValueError):
+            selection_module.calibration_robot_configs(envs)
+    finally:
+        for env in envs:
+            env.channel.close()
+        for server in servers:
+            server.stop(0).wait()
+
+
+def test_actual_rci_set_timeout_preserves_quick_and_explicit_timeouts():
+    _, client_class = load_rci()
+    timeouts = []
+    client = client_class.__new__(client_class)
+    client._rpc_timeout = 30
+    client.channel = SimpleNamespace(unary_unary=lambda *a, **kw:
+        lambda req, timeout: timeouts.append(timeout) or {})
+    client.controller_gain_profile_rpc("Get", {})
+    client.controller_gain_profile_rpc("Set", {"profile": "hard"})
+    client.controller_gain_profile_rpc("Set", {"profile": "hard"}, timeout_s=2)
+    assert timeouts == [30, 75, 2]
+
+
+def test_persisted_nonbase_is_read_without_startup_write():
+    service, gain = rig()
+    service._robot.arm.p = [.5] * 7
+    assert gain.get()["profile"] == "soft"
+    assert not gain.get()["applied"]
+    reset(service)
+    assert gain.get()["applied"]
+    assert not service._robot.arm.calls
+
+
+@pytest.mark.parametrize("p", [[1.] * 6, [float("nan")] * 7, [5.] * 7])
+def test_invalid_pid_readback_cannot_verify(p):
+    service, gain = rig()
+    service._robot.arm.p = p
+    reset(service)
+    assert not gain.get()["applied"]
+    assert not service._robot.arm.calls
+
+
+def test_unsupported_sdk_has_no_automatic_mutation():
+    service, gain = rig()
+    del service._robot.arm
+    service._robot.arm = object()
+    assert not gain.get()["supported"]
+    reset(service)
+    with pytest.raises(GainProfileBusy, match="SDK"):
+        gain.set({"profile": "base"})
+
+
+def test_rpc_deadline_does_not_falsely_confirm_inflight_firmware_apply():
+    service, gain = rig()
+    reset(service)
+    service._robot.arm.release = threading.Event()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+    add_rpc(server, gain)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+    call = channel.unary_unary("/robotenv.ControllerGainProfiles/Set",
+        request_serializer=lambda value: json.dumps(value).encode(), response_deserializer=json.loads)
+    try:
+        with pytest.raises(grpc.RpcError) as error:
+            call({"profile": "hard"}, timeout=.05)
+        assert error.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+        assert not gain.get()["applied"]
+        service._robot.arm.release.set()
+    finally:
+        service._robot.arm.release.set()
+        channel.close()
+        server.stop(2).wait()
+
+
+@pytest.mark.skipif(os.environ.get("RUN_GAIN_SLOW_RPC") != "1", reason="explicit 31-second transport check")
+def test_actual_rci_set_survives_more_than_old_30_second_timeout():
+    _, client_class = load_rci()
+    service, gain = rig()
+    reset(service)
+    original = service._robot.arm.set_pid
+    def delayed(p):
+        time.sleep(31)
+        return original(p)
+    service._robot.arm.set_pid = delayed
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+    add_rpc(server, gain)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    env = client_class.__new__(client_class)
+    env.channel = grpc.insecure_channel(f"127.0.0.1:{port}")
+    env._rpc_timeout = 30
+    try:
+        start = time.monotonic()
+        assert env.controller_gain_profile_rpc("Set", {"profile": "hard"})["applied"]
+        assert time.monotonic() - start >= 31
+    finally:
+        env.channel.close()
+        server.stop(0).wait()
+
+
+def real_worker(service):
+    service._control_loop_stop = threading.Event()
+    service._control_loop_hz = 100
+    for name in ["_start_control_loop", "_stop_control_loop", "_control_loop_run"]:
+        setattr(service, name, MethodType(getattr(VegaRobotEnvService, name), service))
+    entered, release = threading.Event(), threading.Event()
+    first = [True]
+    def tick():
+        if first[0]:
+            first[0] = False
+            entered.set()
+            release.wait(10)
+    service._robot.execute_interpolated_tick = tick
+    service._start_control_loop()
+    assert entered.wait(1)
+    return service._control_loop_thread, release
+
+
+def cleanup_workers(service, release):
+    release.set()
+    service._control_loop_stop.set()
+    for thread in service._gain_control_loop_threads:
+        thread.join(timeout=1)
+
+
+def test_worker_timeout_then_exit_and_reset_restarts_dispatch():
+    service, gain = rig()
+    reset(service)
+    worker, release = real_worker(service)
+    try:
+        with pytest.raises(GainProfileBusy, match="worker"):
+            gain.set({"profile": "hard"})
+        release.set()
+        worker.join(timeout=1)
+        assert not worker.is_alive()
+        reset(service)
+        assert service._control_loop_thread.is_alive()
+        assert service._control_loop_thread is not worker
+        assert gain.set({"profile": "hard"})["applied"]
+        assert service._control_loop_thread.is_alive()
+    finally:
+        cleanup_workers(service, release)
+
+
+def test_reset_recovery_cannot_hide_surviving_old_worker_from_next_set():
+    service, gain = rig()
+    reset(service)
+    worker, release = real_worker(service)
+    try:
+        with pytest.raises(GainProfileBusy, match="worker"):
+            gain.set({"profile": "hard"})
+        reset(service)  # Legacy Reset may replace reference after its own join.
+        assert worker.is_alive()
+        assert service._control_loop_thread is not worker
+        with pytest.raises(GainProfileBusy, match="worker"):
+            gain.set({"profile": "hard"})
+        assert not service._robot.arm.calls
+        release.set()
+        worker.join(timeout=1)
+        reset(service)
+        assert gain.set({"profile": "hard"})["applied"]
+    finally:
+        cleanup_workers(service, release)
+
+
+def test_slow_get_does_not_block_actual_step():
+    service, gain = rig()
+    reset(service)
+    entered, release = threading.Event(), threading.Event()
+    original = service._robot.arm.get_pid
+    def delayed_get():
+        entered.set()
+        assert release.wait(2)
+        return original()
+    service._robot.arm.get_pid = delayed_get
+    with futures.ThreadPoolExecutor() as pool:
+        query = pool.submit(gain.get)
+        assert entered.wait(1)
+        step = pool.submit(service.Step, pb.StepRequest(action_space="cartesian_delta", action=[0.] * 7), context())
+        try:
+            assert step.result(timeout=.5).status == "SUCCESS"
+        finally:
+            release.set()
+        query.result(timeout=1)
+
+
+def test_stationary_refusal_preserves_previous_base_motion():
+    service, gain = rig()
+    reset(service)
+    service._robot.get_robot_state = lambda: ({"joint_velocities": [.5] * 7}, {})
+    with pytest.raises(GainProfileBusy, match="stationary"):
+        gain.set({"profile": "hard"})
+    assert gain.get()["applied"]
+    gain.before_step()  # No spurious Base motion latch for a rejected write.
+    assert not service._robot.arm.calls
+
+
+@pytest.mark.parametrize("source", ["pid", "robot_state"])
+def test_prewrite_transport_failure_preserves_installed_motion(source):
+    service, gain = rig()
+    reset(service)
+    gain.set({"profile": "soft"})
+    calls = list(service._robot.arm.calls)
+    if source == "pid":
+        service._robot.arm.read_failure = True
+    else:
+        def failure():
+            raise RuntimeError("state transport timeout")
+        service._robot.get_robot_state = failure
+    with pytest.raises(RuntimeError):
+        gain.set({"profile": "hard"})
+    assert gain.profile == "soft" and gain.verified
+    gain.before_step()
+    assert service._robot.arm.calls == calls
+
+
+def test_transient_status_get_failure_does_not_latch_motion_failure():
+    service, gain = rig()
+    reset(service)
+    gain.set({"profile": "soft"})
+    service._robot.arm.read_failure = True
+    assert not gain.get()["applied"]  # Report unknown on this failed query.
+    response = service.Step(pb.StepRequest(action_space="cartesian_delta", action=[0.] * 7), context())
+    assert response.status == "SUCCESS"
+    service._robot.arm.read_failure = False
+    assert gain.get()["applied"] and gain.get()["error"] is None
+    service._robot.arm.p = [2.] * 7  # A real observed mismatch must block.
+    assert not gain.get()["applied"]
+    with pytest.raises(GainProfileBusy):
+        gain.before_step()
+
+
+def test_reset_waits_for_concurrent_pid_query_and_confirms():
+    service, gain = rig()
+    reset(service)
+    gain.set({"profile": "soft"})
+    entered, release = threading.Event(), threading.Event()
+    original = service._robot.arm.get_pid
+    first = [True]
+    def delayed_get():
+        if first[0]:
+            first[0] = False
+            entered.set()
+            assert release.wait(2)
+        return original()
+    service._robot.arm.get_pid = delayed_get
+    with futures.ThreadPoolExecutor() as pool:
+        query = pool.submit(gain.get)
+        assert entered.wait(1)
+        resetting = pool.submit(reset, service)
+        time.sleep(.02)
+        assert not resetting.done()
+        release.set()
+        query.result(timeout=1)
+        resetting.result(timeout=1)
+    assert gain.get()["applied"]
+    gain.before_step()
+
+
+def test_invalid_reset_mode_does_not_erase_installed_verification():
+    service, gain = rig()
+    reset(service)
+    gain.set({"profile": "soft"})
+    assert service.Reset(pb.ResetRequest(mode="invalid"), context()).status != "SUCCESS"
+    assert gain.get()["applied"]
+    gain.before_step()
+
+
+def test_step_crossing_gain_change_discards_old_prestate_command():
+    service, gain = rig()
+    reset(service)
+    entered, release = threading.Event(), threading.Event()
+    original = service._robot.get_robot_state
+    first = [True]
+    commands = []
+    service._robot.update_command = lambda *a, **kw: commands.append(a)
+    def state():
+        if first[0]:
+            first[0] = False
+            entered.set()
+            assert release.wait(2)
+        return original()
+    service._robot.get_robot_state = state
+    with futures.ThreadPoolExecutor() as pool:
+        step = pool.submit(service.Step, pb.StepRequest(action_space="cartesian_delta", action=[0.] * 7), context())
+        assert entered.wait(1)
+        assert gain.set({"profile": "hard"})["applied"]
+        release.set()
+        assert step.result(timeout=1).status == "BUSY"
+    assert not commands
