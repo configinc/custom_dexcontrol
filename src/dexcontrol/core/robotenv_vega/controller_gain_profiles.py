@@ -41,6 +41,8 @@ class ControllerGainProfiles:
         self.error = None
         self._resume_loop = False
         self._shutdown = threading.Event()
+        self._inflight_get = None
+        self._set_waiting = False
         self.generation = 0
 
     def static_config(self):
@@ -61,18 +63,46 @@ class ControllerGainProfiles:
     def get(self, request=None, *, _for_reset=False):
         def result(state, observed=False):
             return (state, observed) if _for_reset else state
+        inflight_wait = None
+        inflight = None
         with self._lock:
             if not self._supported():
                 return result(dict(self._state(), unsupported_reason="SDK has no PID Get/Set interface", applied=False))
             if self.applying.is_set():
                 return result(dict(self._state(), applied=False, error="Gain application in progress"))
-        # Hardware queries must never hold the short state lock used by Step.
-        acquired = self._pid_lock.acquire(timeout=12) if _for_reset else self._pid_lock.acquire(blocking=False)
-        if not acquired:
+            if self._shutdown.is_set():
+                return result(dict(self._state(), applied=False, error="Server is shutting down"))
+            if not _for_reset:
+                if self._inflight_get is not None:
+                    if self._inflight_get["waiters"] >= 2:
+                        return result(dict(self._state(), applied=False, error="PID query is busy"))
+                    self._inflight_get["waiters"] += 1
+                    inflight_wait = self._inflight_get
+                else:
+                    inflight = {"done": threading.Event(), "state": None, "observed": False, "waiters": 0}
+                    self._inflight_get = inflight
+        if inflight_wait is not None:
+            if inflight_wait["done"].wait(timeout=1.5) and inflight_wait["state"] is not None:
+                return result(deepcopy(inflight_wait["state"]), inflight_wait["observed"])
             with self._lock:
                 return result(dict(self._state(), applied=False, error="PID query is busy"))
+        # Hardware queries must never hold the short state lock used by Step.
+        acquired = False
+        out_state = None
+        observed = False
         try:
-            observed = False
+            acquired = self._pid_lock.acquire(timeout=12 if _for_reset else 1.5)
+            if not acquired:
+                with self._lock:
+                    out_state = dict(self._state(), applied=False, error="PID query is busy")
+                    return result(out_state, False)
+            with self._lock:
+                if self._shutdown.is_set():
+                    out_state = dict(self._state(), applied=False, error="Server is shutting down")
+                    return result(out_state, False)
+                if self.applying.is_set():
+                    out_state = dict(self._state(), applied=False, error="Gain application in progress")
+                    return result(out_state, False)
             try:
                 measured = validated_p(self.service._robot.arm.get_pid())
                 observed = True
@@ -96,9 +126,20 @@ class ControllerGainProfiles:
                     # episode or erase its last confirmed installation.
                     self.error = str(exc)
             with self._lock:
-                return result(dict(self._state(), applied=bool(observed and self.verified)), observed)
+                out_state = dict(self._state(), applied=bool(observed and self.verified))
+                return result(out_state, observed)
         finally:
-            self._pid_lock.release()
+            if inflight is not None:
+                with self._lock:
+                    if self._inflight_get is inflight:
+                        self._inflight_get = None
+                    if out_state is None:
+                        out_state = dict(self._state(), applied=False, error="PID query is busy")
+                    inflight["state"] = deepcopy(out_state)
+                    inflight["observed"] = observed
+                    inflight["done"].set()
+            if acquired:
+                self._pid_lock.release()
 
     def reset_started(self):
         with self._lock:
@@ -148,15 +189,44 @@ class ControllerGainProfiles:
                         controller_gain_profile_verified=self.verified,
                         controller_factory_p_multipliers=deepcopy(self.measured_p or []))
 
-    def set(self, request):
+    def set(self, request, context=None):
         if not isinstance(request, dict) or set(request) != {"profile"} or request["profile"] not in SCALES:
             raise ValueError('request must contain only profile: soft|base|hard')
         service = self.service
-        if not service._force_calibration_admission_lock.acquire(blocking=False):
-            raise GainProfileBusy("Robot command/calibration admission is busy")
-        acquired_command = False
-        acquired_pid = False
+        # Fast refusals first, then wait for an in-flight PID Get *before*
+        # taking the Step admission/command locks: a slow firmware read must
+        # never stall the 20 Hz Step path. Nothing holds _pid_lock while
+        # blocking on admission/_cmd_lock, so this order cannot deadlock.
+        with self._lock:
+            if self._shutdown.is_set():
+                raise GainProfileBusy("Server is shutting down")
+            if not self._supported():
+                raise GainProfileBusy("SDK has no PID Get/Set interface")
+            if not self.reset_ready:
+                raise GainProfileBusy("Complete physical Reset before changing gains")
+            # At most one Set may wait for the PID lock, so queued Sets cannot
+            # occupy the shared gRPC worker pool that Step/Reset also use.
+            if self._set_waiting or self.applying.is_set():
+                raise GainProfileBusy("Gain application in progress")
+            self._set_waiting = True
         try:
+            acquired_pid = self._pid_lock.acquire(timeout=2.0)
+        finally:
+            with self._lock:
+                self._set_waiting = False
+        if not acquired_pid:
+            raise GainProfileBusy("PID query is busy")
+        acquired_admission = False
+        acquired_command = False
+        try:
+            # The client may have given up while this Set waited for the PID
+            # lock; never start a firmware write for an expired RPC.
+            if context is not None and (not context.is_active() or (
+                    context.time_remaining() is not None and context.time_remaining() <= 0)):
+                raise GainProfileBusy("Set RPC expired while waiting for PID query")
+            acquired_admission = service._force_calibration_admission_lock.acquire(blocking=False)
+            if not acquired_admission:
+                raise GainProfileBusy("Robot command/calibration admission is busy")
             if self._shutdown.is_set():
                 raise GainProfileBusy("Server is shutting down")
             if service._force_calibration_owns_robot.is_set():
@@ -164,9 +234,6 @@ class ControllerGainProfiles:
             acquired_command = service._cmd_lock.acquire(blocking=False)
             if not acquired_command:
                 raise GainProfileBusy("Reset or robot command is active")
-            acquired_pid = self._pid_lock.acquire(blocking=False)
-            if not acquired_pid:
-                raise GainProfileBusy("PID query is busy")
             with self._lock:
                 if not self._supported():
                     raise GainProfileBusy("SDK has no PID Get/Set interface")
@@ -205,6 +272,11 @@ class ControllerGainProfiles:
                     self.selected = True
                     self.verified = False
                 if not np.allclose(current, target, rtol=0, atol=1e-6):
+                    # Recheck right before the firmware write: the deadline may
+                    # have passed while stopping the loop / reading state.
+                    if context is not None and (not context.is_active() or (
+                            context.time_remaining() is not None and context.time_remaining() <= 0)):
+                        raise GainProfileBusy("Set RPC expired before PID write")
                     write_attempted = True
                     response = service._robot.arm.set_pid(target)
                     if not isinstance(response, dict) or response.get("success") is not True:
@@ -244,19 +316,23 @@ class ControllerGainProfiles:
                 self._pid_lock.release()
             if acquired_command:
                 service._cmd_lock.release()
-            service._force_calibration_admission_lock.release()
+            if acquired_admission:
+                service._force_calibration_admission_lock.release()
 
     def shutdown(self):
         self._shutdown.set()
         # Let an acknowledged firmware operation finish before closing its SDK.
         with self.service._force_calibration_admission_lock:
             pass
+        # Drain an in-flight PID Get; later Gets observe the shutdown flag.
+        if self._pid_lock.acquire(timeout=12):
+            self._pid_lock.release()
 
 
 def add_rpc(server, profiles):
     def set_profile(request, context):
         try:
-            return profiles.set(request)
+            return profiles.set(request, context)
         except (ValueError, TypeError) as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
         except GainProfileBusy as exc:

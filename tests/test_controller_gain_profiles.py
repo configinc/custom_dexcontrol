@@ -577,3 +577,214 @@ def test_step_crossing_gain_change_discards_old_prestate_command():
         release.set()
         assert step.result(timeout=1).status == "BUSY"
     assert not commands
+
+
+def test_concurrent_get_coalesces_without_busy_error():
+    service, gain = rig()
+    reset(service)
+    arm = service._robot.arm
+    entered = threading.Event()
+    release = threading.Event()
+    original_get_pid = arm.get_pid
+    get_calls = 0
+
+    def slow_get_pid():
+        nonlocal get_calls
+        get_calls += 1
+        if get_calls == 1:
+            entered.set()
+            assert release.wait(2)
+        return original_get_pid()
+
+    arm.get_pid = slow_get_pid
+    with futures.ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(gain.get)
+        assert entered.wait(1)
+        others = [pool.submit(gain.get) for _ in range(2)]
+        deadline = time.monotonic() + 2
+        while True:
+            with gain._lock:
+                waiters = gain._inflight_get["waiters"] if gain._inflight_get else 0
+            if waiters == 2:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        release.set()
+        results = [first.result(timeout=2)] + [f.result(timeout=2) for f in others]
+
+    assert all(r["applied"] is True and r["error"] is None for r in results)
+    assert get_calls == 1
+
+
+def test_set_waits_for_inflight_get_instead_of_failing_busy():
+    service, gain = rig()
+    reset(service)
+    arm = service._robot.arm
+    entered = threading.Event()
+    release = threading.Event()
+    waiting_for_pid = threading.Event()
+    original_get_pid = arm.get_pid
+    first = [True]
+
+    class TrackingLock:
+        def __init__(self, inner):
+            self._inner = inner
+        def acquire(self, *args, **kwargs):
+            if args == () and kwargs == {"timeout": 2.0}:
+                waiting_for_pid.set()
+            return self._inner.acquire(*args, **kwargs)
+        def release(self):
+            return self._inner.release()
+
+    gain._pid_lock = TrackingLock(gain._pid_lock)
+
+    def slow_first_get_pid():
+        if first[0]:
+            first[0] = False
+            entered.set()
+            assert release.wait(2)
+        return original_get_pid()
+
+    arm.get_pid = slow_first_get_pid
+    with futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_get = pool.submit(gain.get)
+        assert entered.wait(1)
+        fut_set = pool.submit(gain.set, {"profile": "soft"})
+        assert waiting_for_pid.wait(1)
+        release.set()
+        res_get = fut_get.result(timeout=2)
+        res_set = fut_set.result(timeout=2)
+
+    assert res_get["error"] is None
+    assert res_set["applied"] is True
+    assert res_set["profile"] == "soft"
+
+
+def test_set_waiting_for_pid_does_not_block_step_admission():
+    service, gain = rig()
+    reset(service)
+    arm = service._robot.arm
+    entered = threading.Event()
+    release = threading.Event()
+    waiting_for_pid = threading.Event()
+    original_get_pid = arm.get_pid
+    first = [True]
+
+    class TrackingLock:
+        def __init__(self, inner):
+            self._inner = inner
+        def acquire(self, *args, **kwargs):
+            if args == () and kwargs == {"timeout": 2.0}:
+                waiting_for_pid.set()
+            return self._inner.acquire(*args, **kwargs)
+        def release(self):
+            return self._inner.release()
+
+    gain._pid_lock = TrackingLock(gain._pid_lock)
+
+    def slow_first_get_pid():
+        if first[0]:
+            first[0] = False
+            entered.set()
+            assert release.wait(2)
+        return original_get_pid()
+
+    arm.get_pid = slow_first_get_pid
+    with futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_get = pool.submit(gain.get)
+        assert entered.wait(1)
+        fut_set = pool.submit(gain.set, {"profile": "soft"})
+        assert waiting_for_pid.wait(1)
+        # Set is parked on the PID lock; Step admission and the command lock
+        # must remain immediately available.
+        assert service._force_calibration_admission_lock.acquire(blocking=False)
+        service._force_calibration_admission_lock.release()
+        assert service._cmd_lock.acquire(blocking=False)
+        service._cmd_lock.release()
+        release.set()
+        fut_get.result(timeout=2)
+        fut_set.result(timeout=2)
+
+
+def test_set_refused_before_reset_does_not_wait_for_pid_lock():
+    service, gain = rig()
+    reset(service)
+    with gain._lock:
+        gain.reset_ready = False
+
+    class NoAcquireLock:
+        def acquire(self, *args, **kwargs):
+            raise AssertionError("refused Set must not wait for the PID lock")
+        def release(self):
+            raise AssertionError("refused Set must not touch the PID lock")
+
+    gain._pid_lock = NoAcquireLock()
+    with pytest.raises(GainProfileBusy, match="Reset"):
+        gain.set({"profile": "soft"})
+
+
+def test_only_one_set_waits_for_pid_lock():
+    service, gain = rig()
+    reset(service)
+    waiting, release = threading.Event(), threading.Event()
+    inner = gain._pid_lock
+
+    class ParkingLock:
+        def acquire(self, *args, **kwargs):
+            if kwargs == {"timeout": 2.0}:
+                waiting.set()
+                assert release.wait(2)
+            return inner.acquire(*args, **kwargs)
+        def release(self):
+            return inner.release()
+
+    gain._pid_lock = ParkingLock()
+    with futures.ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(gain.set, {"profile": "soft"})
+        assert waiting.wait(1)
+        with pytest.raises(GainProfileBusy, match="in progress"):
+            gain.set({"profile": "hard"})
+        release.set()
+        assert first.result(timeout=2)["profile"] == "soft"
+
+
+def test_set_expired_while_waiting_for_pid_does_not_write():
+    service, gain = rig()
+    reset(service)
+    arm = service._robot.arm
+    set_calls = []
+    original_set_pid = arm.set_pid
+    arm.set_pid = lambda target: set_calls.append(target) or original_set_pid(target)
+    expired = SimpleNamespace(is_active=lambda: False, time_remaining=lambda: 0)
+    with pytest.raises(GainProfileBusy, match="expired"):
+        gain.set({"profile": "soft"}, expired)
+    assert not set_calls
+    assert gain.get()["profile"] == "base"
+
+
+def test_get_after_shutdown_does_not_query_sdk():
+    service, gain = rig()
+    reset(service)
+    arm = service._robot.arm
+    calls = []
+    original_get_pid = arm.get_pid
+    arm.get_pid = lambda: calls.append(1) or original_get_pid()
+    gain.shutdown()
+    state = gain.get()
+    assert state["applied"] is False and "shutting down" in state["error"]
+    assert not calls
+
+
+def test_set_expiring_after_pid_lock_does_not_write():
+    service, gain = rig()
+    reset(service)
+    arm = service._robot.arm
+    set_calls = []
+    original_set_pid = arm.set_pid
+    arm.set_pid = lambda target: set_calls.append(target) or original_set_pid(target)
+    checks = iter([True, False])  # alive after lock wait, expired before write
+    ctx = SimpleNamespace(is_active=lambda: next(checks, False), time_remaining=lambda: None)
+    with pytest.raises(GainProfileBusy, match="expired"):
+        gain.set({"profile": "soft"}, ctx)
+    assert not set_calls
+    assert gain.get()["profile"] == "base"
