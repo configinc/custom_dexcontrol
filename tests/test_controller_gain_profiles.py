@@ -788,3 +788,26 @@ def test_set_expiring_after_pid_lock_does_not_write():
         gain.set({"profile": "soft"}, ctx)
     assert not set_calls
     assert gain.get()["profile"] == "base"
+
+
+def test_firmware_quantized_readback_verifies_and_is_stable():
+    # Field readback on ds-teleop-0004-10: integer firmware P (187 -> 375).
+    quantized = [2.0, 2.0] + [375 / 187] * 5
+    service, gain = rig()
+    arm = service._robot.arm
+    original_set = arm.set_pid
+
+    def quantizing_set(p):
+        response = original_set(p)
+        arm.p = list(quantized)
+        return dict(response, p=list(quantized))
+
+    arm.set_pid = quantizing_set
+    reset(service)
+    state = gain.set({"profile": "hard"})
+    assert state["applied"] and state["error"] is None
+    assert gain.get()["applied"] and gain.get()["error"] is None
+    reset(service)
+    assert gain.get()["applied"]
+    assert len(arm.calls) == 1  # Quantized readback is not rewritten.
+

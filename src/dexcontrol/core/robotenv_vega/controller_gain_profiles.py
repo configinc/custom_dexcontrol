@@ -12,6 +12,14 @@ import numpy as np
 
 
 SCALES = {"soft": 0.5, "base": 1.0, "hard": 2.0}
+# Firmware stores integer P gains, so the multiplier read back is quantized
+# (e.g. factory P 187 x 2.0 is saved as 375 -> 2.0053). Profiles are 2x apart,
+# so a 1% tolerance absorbs quantization without confusing profiles.
+P_READBACK_RTOL = 0.01
+
+
+def p_matches(measured, scale):
+    return bool(np.allclose(measured, [scale] * 7, rtol=P_READBACK_RTOL, atol=1e-6))
 
 
 class GainProfileBusy(RuntimeError):
@@ -110,10 +118,10 @@ class ControllerGainProfiles:
                     self.measured_p = measured
                     if not self.selected:
                         for name, scale in SCALES.items():
-                            if np.allclose(measured, [scale] * 7, rtol=0, atol=1e-6):
+                            if p_matches(measured, scale):
                                 self.profile = name
                                 break
-                    matches = np.allclose(measured, [SCALES[self.profile]] * 7, rtol=0, atol=1e-6)
+                    matches = p_matches(measured, SCALES[self.profile])
                     if not matches:
                         self.verified = False
                         self.error = "PID readback differs from selected profile; Reset and explicitly apply gains"
@@ -150,7 +158,7 @@ class ControllerGainProfiles:
         state, observed = self.get(_for_reset=True)
         with self._lock:
             self.verified = bool(state["supported"] and observed and state["factory_p_multipliers"] is not None and
-                np.allclose(state["factory_p_multipliers"], [SCALES[self.profile]] * 7, rtol=0, atol=1e-6))
+                p_matches(state["factory_p_multipliers"], SCALES[self.profile]))
             self.reset_ready = True
             if self.verified:
                 self.error = None
@@ -271,7 +279,7 @@ class ControllerGainProfiles:
                     self.profile = request["profile"]
                     self.selected = True
                     self.verified = False
-                if not np.allclose(current, target, rtol=0, atol=1e-6):
+                if not p_matches(current, target[0]):
                     # Recheck right before the firmware write: the deadline may
                     # have passed while stopping the loop / reading state.
                     if context is not None and (not context.is_active() or (
@@ -286,7 +294,7 @@ class ControllerGainProfiles:
                     actual = current  # Already read back; no write occurred.
                 with self._lock:
                     self.measured_p = actual
-                    if not np.allclose(actual, target, rtol=0, atol=1e-6):
+                    if not p_matches(actual, target[0]):
                         raise RuntimeError("PID verification mismatch after apply")
                     self.verified = True
                     self.error = None
