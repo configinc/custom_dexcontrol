@@ -5,7 +5,10 @@ SDK. Local tests replace the hardware boundary; importing never writes gains.
 """
 from copy import deepcopy
 import json
+import logging
+import os
 import threading
+import time
 
 import grpc
 import numpy as np
@@ -20,6 +23,36 @@ P_READBACK_RTOL = 0.01
 
 def p_matches(measured, scale):
     return bool(np.allclose(measured, [scale] * 7, rtol=P_READBACK_RTOL, atol=1e-6))
+
+
+# One write + up to two rewrites (~40 s each); RCI Set timeout covers this.
+PID_WRITE_ATTEMPTS = 3
+ARM_ENABLE_TIMEOUT_S = 5.0
+ARM_OPERATION_ENABLED = 2  # dexcomm OperationalStatusEnum.ENABLED
+EVENT_LOG_PATH = os.path.expanduser("~/vega_gain_events.jsonl")
+LOGGER = logging.getLogger("robotenv_vega")
+
+
+def arm_operation_state(robot, side):
+    """Firmware operation state of one arm (2 = ENABLED, 1 = DISABLED); None if unknown."""
+    try:
+        states = robot.robot.get_component_status(show=False)["states"]
+        return int(states[f"{side}_arm"]["operation"])
+    except Exception as exc:  # status is diagnostic; never mask the caller's error
+        LOGGER.warning("Arm status query failed: %s", exc)
+        return None
+
+
+def _log_event(kind, **fields):
+    """Append one gain event to a persistent JSONL file and the server log."""
+    record = dict(time=time.strftime("%Y-%m-%dT%H:%M:%S%z"), kind=kind, **fields)
+    line = json.dumps(record, default=str)
+    LOGGER.info("gain_event %s", line)
+    try:
+        with open(EVENT_LOG_PATH, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
 
 class GainProfileBusy(RuntimeError):
@@ -286,10 +319,17 @@ class ControllerGainProfiles:
                             context.time_remaining() is not None and context.time_remaining() <= 0)):
                         raise GainProfileBusy("Set RPC expired before PID write")
                     write_attempted = True
-                    response = service._robot.arm.set_pid(target)
-                    if not isinstance(response, dict) or response.get("success") is not True:
-                        raise RuntimeError("PID write not acknowledged: " + str(response))
-                    actual = validated_p(service._robot.arm.get_pid())
+                    # Firmware leaves the arm DISABLED after its factory-mode
+                    # PID save; re-enable in place whatever the write outcome.
+                    try:
+                        actual = self._write_pid(target, current, context)
+                    except Exception:
+                        try:
+                            self._reenable_arm()
+                        except Exception as enable_exc:
+                            LOGGER.error("Re-enable after failed PID write failed: %s", enable_exc)
+                        raise
+                    self._reenable_arm()
                 else:
                     actual = current  # Already read back; no write occurred.
                 with self._lock:
@@ -326,6 +366,59 @@ class ControllerGainProfiles:
                 service._cmd_lock.release()
             if acquired_admission:
                 service._force_calibration_admission_lock.release()
+
+    def _write_pid(self, target, before, context):
+        """Write P and read back; rewrite when firmware drops joints.
+
+        Observed on Vega firmware: set_pid acknowledges success while ~1 in 20
+        writes leaves a single joint at its previous multiplier.
+        """
+        arm = self.service._robot.arm
+        actual = None
+        for attempt in range(1, PID_WRITE_ATTEMPTS + 1):
+            if attempt > 1 and context is not None and (not context.is_active() or (
+                    context.time_remaining() is not None and context.time_remaining() <= 0)):
+                break
+            response = arm.set_pid(target)
+            _log_event("pid_write", side=self._side(), attempt=attempt, target=target[0],
+                       before=before, response=response)
+            if not isinstance(response, dict) or response.get("success") is not True:
+                raise RuntimeError("PID write not acknowledged: " + str(response))
+            actual = validated_p(arm.get_pid())
+            _log_event("pid_readback", side=self._side(), attempt=attempt, target=target[0],
+                       readback=actual, match=p_matches(actual, target[0]))
+            if p_matches(actual, target[0]):
+                break
+            LOGGER.warning("PID readback %s != %s after write %d/%d; rewriting",
+                           actual, target[0], attempt, PID_WRITE_ATTEMPTS)
+            before = actual
+        return actual
+
+    def _side(self):
+        return getattr(self.service, "arm_side", "?")
+
+    def _reenable_arm(self):
+        """Re-enable position mode in place after a firmware PID save.
+
+        Pending command state is cleared and the motion manager is synced to
+        the measured pose first, so enabling holds the current position and
+        commands no motion. Raises if the arm does not report ENABLED.
+        """
+        robot = self.service._robot
+        pose = np.asarray(robot.arm.get_joint_pos(), dtype=np.float64)
+        robot.reset_filter_state()
+        robot.sync_motion_manager_with_arm(pose)
+        robot.arm.set_modes(["position"] * 7)
+        state = None
+        deadline = time.monotonic() + ARM_ENABLE_TIMEOUT_S
+        while True:
+            state = arm_operation_state(robot, self._side())
+            if state == ARM_OPERATION_ENABLED or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        _log_event("arm_reenable", side=self._side(), operation=state)
+        if state != ARM_OPERATION_ENABLED:
+            raise RuntimeError(f"Arm not enabled after PID write (operation={state}); restart robot server")
 
     def shutdown(self):
         self._shutdown.set()

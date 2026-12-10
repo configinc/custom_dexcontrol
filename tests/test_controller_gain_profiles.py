@@ -32,6 +32,19 @@ class Arm:
         self.mismatch = False
         self.entered = threading.Event()
         self.release = None
+        self.operation = 2  # ENABLED
+        self.drop_joint_writes = 0  # next N writes leave joint 5 unchanged
+        self.enable_works = True
+        self.mode_calls = 0
+
+    def get_joint_pos(self):
+        return np.zeros(7)
+
+    def set_modes(self, modes):
+        assert modes == ["position"] * 7
+        self.mode_calls += 1
+        if self.enable_works:
+            self.operation = 2
 
     def get_pid(self):
         if self.read_failure:
@@ -43,10 +56,15 @@ class Arm:
         self.entered.set()
         if self.release is not None:
             assert self.release.wait(3)
+        self.operation = 1  # firmware factory-mode save leaves the arm DISABLED
         if self.failure:
             return dict(success=False, message=self.failure)
         if not self.mismatch:
+            old = self.p
             self.p = list(p)
+            if self.drop_joint_writes:
+                self.drop_joint_writes -= 1
+                self.p[5] = old[5]
         return dict(success=True, p=deepcopy(self.p))
 
 
@@ -56,7 +74,13 @@ def rig():
     service._robot = SimpleNamespace(arm=arm, hand=None, interpolation_enabled=False,
         get_robot_state=lambda: ({"joint_velocities": np.zeros(7), "cartesian_position": np.zeros(7)}, {}),
         update_command=lambda *a, **kw: None,
-        create_action_dict=lambda *a, **kw: {"target_cartesian_delta": [0.] * 6})
+        create_action_dict=lambda *a, **kw: {"target_cartesian_delta": [0.] * 6},
+        reset_filter_state=lambda: None,
+        sync_motion_manager_with_arm=lambda pose: None,
+        robot=SimpleNamespace(get_component_status=lambda show=False: {"states": {
+            "left_arm": {"connection": 2, "operation": arm.operation},
+            "right_arm": {"connection": 2, "operation": arm.operation}}}))
+    sys.modules[ControllerGainProfiles.__module__].EVENT_LOG_PATH = os.devnull
     service._cmd_lock = threading.Lock()
     service._force_calibration_admission_lock = threading.Lock()
     service._force_calibration_owns_robot = threading.Event()
@@ -811,3 +835,66 @@ def test_firmware_quantized_readback_verifies_and_is_stable():
     assert gain.get()["applied"]
     assert len(arm.calls) == 1  # Quantized readback is not rewritten.
 
+
+
+def test_dropped_joint_write_is_rewritten_and_arm_reenabled():
+    # Field 0004-10 (12/09, 12/10): set_pid acks success but one joint keeps its
+    # old multiplier, and the factory-mode save leaves the arm DISABLED.
+    service, gain = rig()
+    arm = service._robot.arm
+    arm.p = [.5] * 7
+    arm.drop_joint_writes = 1
+    reset(service)
+    state = gain.set({"profile": "hard"})
+    assert state["applied"] and state["factory_p_multipliers"] == [2.] * 7
+    assert len(arm.calls) == 2
+    assert arm.operation == 2 and arm.mode_calls == 1
+    gain.before_step()
+
+
+def test_persistent_dropped_joint_stops_after_bounded_rewrites_and_reenables():
+    service, gain = rig()
+    arm = service._robot.arm
+    arm.p = [.5] * 7
+    arm.drop_joint_writes = 99
+    reset(service)
+    with pytest.raises(RuntimeError, match="mismatch"):
+        gain.set({"profile": "hard"})
+    assert len(arm.calls) == 3
+    assert arm.operation == 2  # Re-enabled in place even though verification failed.
+    with pytest.raises(GainProfileBusy):
+        gain.before_step()
+
+
+def test_arm_left_disabled_after_write_is_reported(monkeypatch):
+    module = sys.modules[ControllerGainProfiles.__module__]
+    monkeypatch.setattr(module, "ARM_ENABLE_TIMEOUT_S", .3)
+    service, gain = rig()
+    arm = service._robot.arm
+    arm.enable_works = False
+    reset(service)
+    with pytest.raises(RuntimeError, match="not enabled"):
+        gain.set({"profile": "hard"})
+    assert not gain.get()["applied"]
+    with pytest.raises(GainProfileBusy):
+        gain.before_step()
+
+
+def test_no_write_means_no_mode_change():
+    service, gain = rig()
+    reset(service)
+    gain.set({"profile": "base"})  # Already 1.0: no firmware write.
+    assert service._robot.arm.calls == [] and service._robot.arm.mode_calls == 0
+
+
+def test_reset_timeout_on_disabled_arm_fails_instead_of_reporting_reached(monkeypatch):
+    service, gain = rig()
+    arm = service._robot.arm
+    arm.operation = 1
+    arm._send_position_command = lambda q: None  # Disabled arm ignores commands.
+    service._RESET_TIMEOUT_S = .05
+    service._RESET_CMD_HZ = 200.
+    with pytest.raises(RuntimeError, match="not enabled"):
+        VegaRobotEnvService._move_incremental(service, np.ones(7))
+    arm.operation = 2  # Enabled but slow: original warning-only behavior is kept.
+    VegaRobotEnvService._move_incremental(service, np.ones(7))

@@ -33,7 +33,8 @@ from core.robotenv_vega.force_calibration_lifecycle import (  # noqa: E402
     ForceCalibrationLifecycle,
 )
 from core.robotenv_vega.controller_gain_profiles import (  # noqa: E402
-    ControllerGainProfiles, GainProfileBusy, add_rpc as add_controller_gain_rpc,
+    ARM_OPERATION_ENABLED, ControllerGainProfiles, GainProfileBusy,
+    add_rpc as add_controller_gain_rpc, arm_operation_state,
 )
 from core.robotenv_vega.vega_force_calibration import (  # noqa: E402
     DesiredNormalResetJointPositionsRad,
@@ -1644,6 +1645,14 @@ class VegaRobotEnvService(robotenv_pb2_grpc.RobotEnvServicer):
                 "Reset move timed out after %.1fs (max_err=%.4f rad, tol=%.4f)",
                 t_max, max_err, tol,
             )
+            # A DISABLED arm (e.g. left so by a firmware PID save) ignores
+            # commands; fail the Reset instead of reporting it as reached.
+            operation = arm_operation_state(self._robot, self.arm_side)
+            if operation is not None and operation != ARM_OPERATION_ENABLED:
+                raise RuntimeError(
+                    f"{self.arm_side} arm is not enabled (operation={operation}); "
+                    "restart the robot server"
+                )
 
     def _extract_target_joints(self, request) -> np.ndarray:
         if "joint_positions" not in request.params:
