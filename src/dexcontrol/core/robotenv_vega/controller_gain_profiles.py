@@ -27,7 +27,9 @@ def p_matches(measured, scale):
 
 # One write + up to two rewrites (~40 s each); RCI Set timeout covers this.
 PID_WRITE_ATTEMPTS = 3
-ARM_ENABLE_TIMEOUT_S = 5.0
+ARM_ENABLE_TIMEOUT_S = 3.0
+ARM_ENABLE_HOLD_S = 1.0
+ARM_ENABLE_ATTEMPTS = 4
 ARM_OPERATION_ENABLED = 2  # dexcomm OperationalStatusEnum.ENABLED
 EVENT_LOG_PATH = os.path.expanduser("~/vega_gain_events.jsonl")
 LOGGER = logging.getLogger("robotenv_vega")
@@ -408,17 +410,28 @@ class ControllerGainProfiles:
         pose = np.asarray(robot.arm.get_joint_pos(), dtype=np.float64)
         robot.reset_filter_state()
         robot.sync_motion_manager_with_arm(pose)
-        robot.arm.set_modes(["position"] * 7)
         state = None
-        deadline = time.monotonic() + ARM_ENABLE_TIMEOUT_S
+        for attempt in range(1, ARM_ENABLE_ATTEMPTS + 1):
+            # Firmware sometimes ignores the first mode request right after a
+            # PID save (0004-10, 12/10 13:14); re-request and require that
+            # ENABLED holds briefly instead of trusting a single sample.
+            robot.arm.set_modes(["position"] * 7)
+            state = self._wait_operation(robot, ARM_OPERATION_ENABLED, ARM_ENABLE_TIMEOUT_S)
+            if state == ARM_OPERATION_ENABLED:
+                time.sleep(ARM_ENABLE_HOLD_S)
+                state = arm_operation_state(robot, self._side())
+            _log_event("arm_reenable", side=self._side(), attempt=attempt, operation=state)
+            if state == ARM_OPERATION_ENABLED:
+                return
+        raise RuntimeError(f"Arm not enabled after PID write (operation={state}); restart robot server")
+
+    def _wait_operation(self, robot, wanted, timeout_s):
+        deadline = time.monotonic() + timeout_s
         while True:
             state = arm_operation_state(robot, self._side())
-            if state == ARM_OPERATION_ENABLED or time.monotonic() >= deadline:
-                break
+            if state == wanted or time.monotonic() >= deadline:
+                return state
             time.sleep(0.2)
-        _log_event("arm_reenable", side=self._side(), operation=state)
-        if state != ARM_OPERATION_ENABLED:
-            raise RuntimeError(f"Arm not enabled after PID write (operation={state}); restart robot server")
 
     def shutdown(self):
         self._shutdown.set()

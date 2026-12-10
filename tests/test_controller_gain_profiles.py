@@ -35,6 +35,7 @@ class Arm:
         self.operation = 2  # ENABLED
         self.drop_joint_writes = 0  # next N writes leave joint 5 unchanged
         self.enable_works = True
+        self.ignore_enables = 0
         self.mode_calls = 0
 
     def get_joint_pos(self):
@@ -43,7 +44,9 @@ class Arm:
     def set_modes(self, modes):
         assert modes == ["position"] * 7
         self.mode_calls += 1
-        if self.enable_works:
+        if self.ignore_enables:
+            self.ignore_enables -= 1
+        elif self.enable_works:
             self.operation = 2
 
     def get_pid(self):
@@ -81,6 +84,7 @@ def rig():
             "left_arm": {"connection": 2, "operation": arm.operation},
             "right_arm": {"connection": 2, "operation": arm.operation}}}))
     sys.modules[ControllerGainProfiles.__module__].EVENT_LOG_PATH = os.devnull
+    sys.modules[ControllerGainProfiles.__module__].ARM_ENABLE_HOLD_S = 0
     service._cmd_lock = threading.Lock()
     service._force_calibration_admission_lock = threading.Lock()
     service._force_calibration_owns_robot = threading.Event()
@@ -330,7 +334,7 @@ def test_actual_rci_set_timeout_preserves_quick_and_explicit_timeouts():
     client.controller_gain_profile_rpc("Get", {})
     client.controller_gain_profile_rpc("Set", {"profile": "hard"})
     client.controller_gain_profile_rpc("Set", {"profile": "hard"}, timeout_s=2)
-    assert timeouts == [30, 75, 2]
+    assert timeouts == [30, 180, 2]
 
 
 def test_persisted_nonbase_is_read_without_startup_write():
@@ -869,6 +873,7 @@ def test_persistent_dropped_joint_stops_after_bounded_rewrites_and_reenables():
 def test_arm_left_disabled_after_write_is_reported(monkeypatch):
     module = sys.modules[ControllerGainProfiles.__module__]
     monkeypatch.setattr(module, "ARM_ENABLE_TIMEOUT_S", .3)
+    monkeypatch.setattr(module, "ARM_ENABLE_HOLD_S", 0)
     service, gain = rig()
     arm = service._robot.arm
     arm.enable_works = False
@@ -898,3 +903,16 @@ def test_reset_timeout_on_disabled_arm_fails_instead_of_reporting_reached(monkey
         VegaRobotEnvService._move_incremental(service, np.ones(7))
     arm.operation = 2  # Enabled but slow: original warning-only behavior is kept.
     VegaRobotEnvService._move_incremental(service, np.ones(7))
+
+
+def test_ignored_first_enable_request_is_retried(monkeypatch):
+    # Field 0004-10 12/10 13:14: first mode request after a save was ignored.
+    module = sys.modules[ControllerGainProfiles.__module__]
+    monkeypatch.setattr(module, "ARM_ENABLE_TIMEOUT_S", .3)
+    monkeypatch.setattr(module, "ARM_ENABLE_HOLD_S", 0)
+    service, gain = rig()
+    arm = service._robot.arm
+    arm.ignore_enables = 1
+    reset(service)
+    assert gain.set({"profile": "hard"})["applied"]
+    assert arm.operation == 2 and arm.mode_calls == 2
